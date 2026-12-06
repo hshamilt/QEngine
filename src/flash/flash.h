@@ -495,21 +495,32 @@ struct NgramDev {          // n-gram table for the device-side gather (pinned + 
     long long mult[3];
     long long vsz[PLE_HEADS], voff[PLE_HEADS];
 };
-// Pinned + mapped host memory without cudaHostAlloc (2-3 GB/s, holds the driver lock): 2 MB-aligned THP memory,
-// filled (src) or zeroed (src null) by `threads` threads, each page-locking its own chunk with
-// cudaHostRegister(Mapped | Portable) as soon as it is filled (chunked: ~8-12 GB/s for the 102 GB n-gram file vs
-// 2.7); chunked memory is for kernel access only (a cudaMemcpy across two registrations fails with invalid value),
-// otherwise one registration of the whole buffer after the fill. Device address == host address (UVA). Never freed.
+// Pinned + mapped host memory without cudaHostAlloc: 2 MB-aligned THP memory, filled (src) or zeroed (src null) by
+// `threads` threads, then page-locked with cudaHostRegister(Mapped | Portable). Registration after the fill costs about
+// what the fill does (both stream the buffer). Without `whole` the buffer is registered in page-aligned chunks (one
+// registration when the caller needs a cudaMemcpy across it: `chunked` false). `whole` gives the boundaries (offsets
+// from the returned pointer: first 0, last n) of sub-ranges that a kernel reads linearly from their own device pointer
+// (the n-gram table's 128 shards): on a device whose registered-memory alias is not the host pointer
+// (cudaDevAttrCanUseHostPointerForRegisteredMem == 0, WSL) each becomes one registration, because separate
+// registrations' device aliases are not contiguous there and a base + row read that leaves its registration reads
+// other memory; with true UVA (native Linux) the alias is the host address and the chunked registration stays. Chunked
+// memory is for kernel access only (a cudaMemcpy across two registrations fails with invalid value). Always take the
+// device address from cudaHostGetDevicePointer. Never freed.
 // numa: NUMA nodes for the pages (one: preferred, several: interleaved; empty or a single-node machine: default)
-char* pin_host(const void* src, size_t n, int threads = 32, bool chunked = false, const std::vector<int>& numa = {});
-// The same for n bytes of a file at off whose mapping is src (chunked registration): 8 MB blocks resident in the
-// page cache are copied, the others read with O_DIRECT (no page-cache churn: the file is larger than what stays
-// cached next to its pinned copy, and its reads evicted the expert weights read next); the file's cached pages are
-// dropped afterwards (POSIX_FADV_DONTNEED). Returns the address of byte off (the buffer may start up to 4 KB earlier).
+char* pin_host(const void* src, size_t n, int threads = 32, bool chunked = false, const std::vector<int>& numa = {},
+               const std::vector<size_t>* whole = nullptr);
+// The same for n bytes of a file at off whose mapping is src: 8 MB blocks resident in the page cache are copied, the
+// others read with O_DIRECT (no page-cache churn: the file is larger than what stays cached next to its pinned copy,
+// and its reads evicted the expert weights read next); the file's cached pages are dropped afterwards
+// (POSIX_FADV_DONTNEED). Returns the address of byte off (the buffer may start up to 4 KB earlier). whole: as pin_host.
 char* pin_host_file(const std::string& path, size_t off, size_t n, const void* src, int threads = 32,
-                    const std::vector<int>& numa = {});
-// [qwen4-replica] the table from the replica router's sealed memfd (flash.cu); nullptr: not usable, pin a private copy
-char* pin_host_memfd(int fd, const std::string& path, size_t off, size_t n);
+                    const std::vector<int>& numa = {}, const std::vector<size_t>* whole = nullptr);
+// [qwen4-replica] the table from the replica router's sealed memfd (flash.cu); nullptr: not usable, pin a private copy.
+// whole: as pin_host (the shards are registered on their own here too).
+char* pin_host_memfd(int fd, const std::string& path, size_t off, size_t n, const std::vector<size_t>* whole = nullptr);
+// How many of the `off.size()` equal-length ranges (len bytes) at base + off[i] have a device alias that is not
+// contiguous: 0 means a kernel can read base + off[i] + k for every k < len. The load-time check of pin_host's `whole`.
+int pin_alias_breaks(const char* base, const std::vector<size_t>& off, size_t len);
 // Gives a pin_host / pin_host_file buffer back (its address as returned): every registration unregistered in an idle gap
 // of the scheduler (drv_gate.h), the pages returned piece by piece, the buffer freed. Nothing may read it any more.
 // false: not a recorded buffer, stop was set while waiting, or a piece failed to unregister (those pieces and the buffer
