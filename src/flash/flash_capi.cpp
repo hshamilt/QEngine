@@ -4860,12 +4860,29 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
                 madvise((void*)(lo & ~(uintptr_t)4095), hi - (lo & ~(uintptr_t)4095), MADV_RANDOM);
         }
         if (!pinned) ng_fd = -1;
-        char* pin = (pinned && ng_fd >= 0) ? pin_host_memfd(ng_fd, fpath, foff, hi - lo) : nullptr;
+        // the gather reads a shard as its device base + row * NGRAM_Q8_ROW, so every shard has to lie inside one
+        // registration (pin_host's `whole`): the device aliases of separate registrations are not contiguous on WSL
+        std::vector<size_t> ng_off(128);
+        for (int i = 0; i < 128; i++) {
+            ng_off[i] = (size_t)((uintptr_t)tens(i).data - lo);
+            CHECK(tens(i).nbytes == tens(0).nbytes, "n-gram shard %d has %zu bytes, shard 0 has %zu (the gather needs equal shards)",
+                  i, (size_t)tens(i).nbytes, (size_t)tens(0).nbytes);
+        }
+        std::sort(ng_off.begin(), ng_off.end());  // (safetensors order need not be numeric: shard_0, shard_1, shard_10, ...)
+        std::vector<size_t> ng_whole(ng_off);
+        ng_whole.push_back(hi - lo);
+        char* pin = (pinned && ng_fd >= 0) ? pin_host_memfd(ng_fd, fpath, foff, hi - lo, &ng_whole) : nullptr;
         const bool ng_shared = pin != nullptr;
         if (!pin)
             pin = !pinned ? (char*)lo
-                  : fpath.empty() ? pin_host((const void*)lo, hi - lo, 32, true, ng_nodes)
-                                  : pin_host_file(fpath, foff, hi - lo, (const void*)lo, 32, ng_nodes);
+                  : fpath.empty() ? pin_host((const void*)lo, hi - lo, 32, true, ng_nodes, &ng_whole)
+                                  : pin_host_file(fpath, foff, hi - lo, (const void*)lo, 32, ng_nodes, &ng_whole);
+        if (pinned) {  // (verify the contract: a broken alias would gather rows from other device memory)
+            const int brk = pin_alias_breaks(pin, ng_off, (size_t)tens(0).nbytes);
+            CHECK(brk == 0, "pinned n-gram table: %d of the 128 shards are not contiguous in device memory (the device "
+                  "aliases of separate cudaHostRegister ranges are not contiguous on this driver): run with FLASH_NGRAM_PIN=0 "
+                  "(page cache, staged rows)", brk);
+        }
         e->ng_map.assign(128, nullptr);
         for (int i = 0; i < 128; i++) e->ng_map[i] = (const char*)tens(i).data;  // (the file mapping: stage 5's page-cache path)
         if (pinned && ng8 && !ng_shared) {  // (a shared table is never given back: the other replicas read it)

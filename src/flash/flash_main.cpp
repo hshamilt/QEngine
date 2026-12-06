@@ -315,8 +315,23 @@ int main(int argc, char** argv) {
         const bool pinned = env_int("FLASH_NGRAM_PIN", 1);  // 0: file mapping (HMM)
         if (!pinned && (env_int("FLASH_NGRAM_RANDOM", 1)))  // random rows: no read-around
             madvise((void*)(b & ~(uintptr_t)4095), e - (b & ~(uintptr_t)4095), MADV_RANDOM);
+        std::vector<size_t> ng_off(128);
+        for (int i = 0; i < 128; i++) {
+            ng_off[i] = (size_t)((uintptr_t)tens(i).data - b);
+            CHECK(tens(i).nbytes == tens(0).nbytes, "n-gram shard %d has %zu bytes, shard 0 has %zu (the gather needs equal shards)",
+                  i, (size_t)tens(i).nbytes, (size_t)tens(0).nbytes);
+        }
+        std::sort(ng_off.begin(), ng_off.end());  // (safetensors order need not be numeric: shard_0, shard_1, shard_10, ...)
+        std::vector<size_t> ng_whole(ng_off);
+        ng_whole.push_back(e - b);
         char* pin = !pinned ? (char*)b
-                  : fpath.empty() ? pin_host((const void*)b, e - b, 32, true) : pin_host_file(fpath, foff, e - b, (const void*)b);
+                  : fpath.empty() ? pin_host((const void*)b, e - b, 32, true, {}, &ng_whole)
+                                  : pin_host_file(fpath, foff, e - b, (const void*)b, 32, {}, &ng_whole);
+        if (pinned) {
+            const int brk = pin_alias_breaks(pin, ng_off, (size_t)tens(0).nbytes);
+            CHECK(brk == 0, "pinned n-gram table: %d of the 128 shards are not contiguous in device memory: run with "
+                  "FLASH_NGRAM_PIN=0 (page cache, staged rows)", brk);
+        }
         for (int i = 0; i < 128; i++) {
             const char* h = pin + ((uintptr_t)tens(i).data - b);  // host gathers from the pinned copy
             void* dp = (void*)h;

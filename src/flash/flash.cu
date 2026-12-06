@@ -150,9 +150,17 @@ bool unpin_host(const void* ret, const std::atomic<bool>* stop, size_t* bytes, d
             worst = std::max(worst, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
         }
         if (e != cudaSuccess) { nbad++; continue; }  // (still pinned: its pages stay)
+        // madvise needs page-aligned addresses, and the registrations of the n-gram table's shards start at the shard
+        // tensors' byte offsets (not page multiples): advise the page-aligned interior of each piece only. A boundary
+        // page shared with the next registration is left to that registration's own piece (advising it here would drop
+        // pages of a range that is still pinned); those few pages go with ::free below.
         constexpr size_t PIECE = (size_t)256 << 20;
-        for (size_t o = 0; o < n; o += PIECE) {
-            madvise(p + o, std::min(PIECE, n - o), MADV_DONTNEED);
+        const long pg = sysconf(_SC_PAGESIZE);
+        const size_t PG = pg > 0 ? (size_t)pg : 4096;
+        const uintptr_t a = ((uintptr_t)p + PG - 1) & ~(uintptr_t)(PG - 1);
+        const uintptr_t z = ((uintptr_t)p + n) & ~(uintptr_t)(PG - 1);
+        for (uintptr_t o = a; o < z; o += PIECE) {
+            madvise((void*)o, std::min<uintptr_t>(PIECE, z - o), MADV_DONTNEED);
             std::this_thread::yield();
         }
     }
@@ -164,7 +172,88 @@ bool unpin_host(const void* ret, const std::atomic<bool>* stop, size_t* bytes, d
     return true;
 }
 
-char* pin_host_file(const std::string& path, size_t off, size_t n, const void* src, int threads, const std::vector<int>& numa) {
+namespace {
+// Whether the device uses the host address of registered memory directly (true UVA, native Linux): then a
+// registration's device alias is the host pointer and the page-aligned chunked registration is fine. WSL hands out
+// unrelated aliases per registration (see pin_segments), so the shards are registered on their own there.
+bool pin_uva_host_pointer() {
+    int dev = 0, v = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return false; }
+    if (cudaDeviceGetAttribute(&v, cudaDevAttrCanUseHostPointerForRegisteredMem, dev) != cudaSuccess) { cudaGetLastError(); return false; }
+    return v != 0;
+}
+// The registration units of a pinned buffer, as host byte ranges from the allocation base p. `whole` gives the
+// boundaries (offsets from the returned pointer: first 0, last n) of sub-ranges that a kernel reads linearly from
+// their own device pointer: each becomes one registration, so the device alias cudaHostGetDevicePointer returns for
+// its start stays valid through its last byte. Separate registrations do NOT have contiguous device aliases in general
+// (WSL: the driver interleaves them): a base + row * stride read that leaves its registration reads other memory.
+// Without `whole` (or with true UVA, where the alias is the host address): one_range registers cap as it is (pin_host
+// without `chunked`: a cudaMemcpy across two registrations fails), otherwise page-aligned chunks, `threads` of them.
+std::vector<std::pair<size_t, size_t>> pin_segments(size_t n, size_t cap, size_t lead, const std::vector<size_t>* whole,
+                                                    int threads, bool one_range) {
+    std::vector<std::pair<size_t, size_t>> s;
+    if (one_range) {
+        s.push_back({0, cap});
+        return s;
+    }
+    bool tiles = whole && whole->size() >= 2 && whole->front() == 0 && whole->back() == n;
+    for (size_t i = 1; tiles && i < whole->size(); i++) tiles = (*whole)[i] > (*whole)[i - 1];
+    if (tiles && !pin_uva_host_pointer()) {
+        for (size_t i = 0; i + 1 < whole->size(); i++) s.push_back({lead + (*whole)[i], lead + (*whole)[i + 1]});
+        return s;
+    }
+    threads = std::max(1, threads);
+    const size_t PG = (size_t)2 << 20;
+    const size_t nt = std::max<size_t>(1, std::min<size_t>((size_t)threads, std::max<size_t>(1, cap / PG)));
+    for (size_t t = 0; t < nt; t++) {
+        const size_t a = cap / PG * t / nt * PG;
+        const size_t b = t + 1 == nt ? cap : cap / PG * (t + 1) / nt * PG;  // (the last chunk ends at cap, which pin_host_memfd does not 2 MB-round)
+        s.push_back({a, b});
+    }
+    return s;
+}
+// Registers the segments, `threads` at a time (host_register_wait: out of memory is retried). The first error, else
+// cudaSuccess.
+cudaError_t pin_register(char* p, const std::vector<std::pair<size_t, size_t>>& segs, int threads, const char* what) {
+    std::vector<cudaError_t> err(segs.size(), cudaSuccess);
+    std::atomic<size_t> next{0};
+    std::atomic<bool> failed{false};
+    auto work = [&] {
+        for (size_t i; !failed.load() && (i = next++) < segs.size();) {
+            err[i] = host_register_wait(p + segs[i].first, segs[i].second - segs[i].first,
+                                        cudaHostRegisterMapped | cudaHostRegisterPortable, what);
+            if (err[i] != cudaSuccess) failed.store(true);  // (do not retry 128 segments x the 60 s OOM wait)
+        }
+    };
+    threads = std::max(1, threads);
+    const int nt = (int)std::max<size_t>(1, std::min<size_t>((size_t)threads, segs.size()));
+    std::vector<std::thread> th;
+    for (int t = 1; t < nt; t++) th.emplace_back(work);
+    work();
+    for (auto& x : th) x.join();
+    for (auto e : err)
+        if (e != cudaSuccess) return e;
+    return cudaSuccess;
+}
+}  // namespace
+
+int pin_alias_breaks(const char* base, const std::vector<size_t>& off, size_t len) {
+    if (len == 0) return (int)off.size();
+    int bad = 0;
+    for (size_t o : off) {
+        void* a = nullptr;
+        void* z = nullptr;
+        const bool ok = cudaHostGetDevicePointer(&a, (void*)(base + o), 0) == cudaSuccess &&
+                        cudaHostGetDevicePointer(&z, (void*)(base + o + len - 1), 0) == cudaSuccess &&
+                        (uintptr_t)z == (uintptr_t)a + len - 1;
+        if (!ok) bad++;
+    }
+    cudaGetLastError();
+    return bad;
+}
+
+char* pin_host_file(const std::string& path, size_t off, size_t n, const void* src, int threads, const std::vector<int>& numa,
+                    const std::vector<size_t>* whole) {
     constexpr size_t PG = (size_t)2 << 20, BLK = (size_t)8 << 20, AL = 4096;
     const size_t lead = off % AL, foff = off - lead;  // the buffer starts at file offset foff (O_DIRECT alignment)
     const size_t tot = lead + n, cap = (tot + PG - 1) / PG * PG;
@@ -195,7 +284,6 @@ char* pin_host_file(const std::string& path, size_t off, size_t n, const void* s
     threads = (int)std::max<size_t>(1, std::min<size_t>(threads, cap / PG));
     const bool split = host_ptr_is_dev_ptr();  // [wddm-pin] false: one registration after the fill
     std::vector<std::thread> th;
-    std::vector<cudaError_t> err(threads, cudaSuccess);
     std::vector<size_t> hit(threads, 0);
     for (int t = 0; t < threads; t++)
         th.emplace_back([&, t] {
@@ -236,22 +324,15 @@ char* pin_host_file(const std::string& path, size_t off, size_t n, const void* s
                 if (e > ve) memset(p + ve, 0, e - ve);
                 charge.touched(e - b);
             }
-            if (split) err[t] = host_register_wait(p + c0, c1 - c0, cudaHostRegisterMapped | cudaHostRegisterPortable, "pin_host_file");
         });
     for (auto& x : th) x.join();
-    if (!split) err[0] = host_register_wait(p, cap, cudaHostRegisterMapped | cudaHostRegisterPortable, "pin_host_file");
-    for (auto e : err) {
-        if (e != cudaSuccess && e != cudaErrorMemoryAllocation) qe_diag::explain_start_failure("pin_host_file: cudaHostRegister", e);
-        CHECK(e == cudaSuccess, "pin_host_file: cudaHostRegister: %s", cudaGetErrorString(e));
-    }
+    const std::vector<std::pair<size_t, size_t>> segs = pin_segments(n, cap, lead, whole, threads, false);
+    const cudaError_t re = pin_register(p, segs, threads, "pin_host_file");
+    if (re != cudaSuccess && re != cudaErrorMemoryAllocation) qe_diag::explain_start_failure("pin_host_file: cudaHostRegister", re);
+    CHECK(re == cudaSuccess, "pin_host_file: cudaHostRegister: %s", cudaGetErrorString(re));
     {
         std::vector<std::pair<char*, size_t>> regs;
-        if (!split) regs.push_back({p, cap});
-        else
-            for (int t = 0; t < threads; t++) {
-                const size_t c0 = cap / PG * t / threads * PG, c1 = cap / PG * (t + 1) / threads * PG;
-                regs.push_back({p + c0, c1 - c0});
-            }
+        for (const auto& s : segs) regs.push_back({p + s.first, s.second - s.first});
         pin_note(p + lead, p, cap, std::move(regs));
     }
     size_t h = 0;
@@ -269,7 +350,7 @@ char* pin_host_file(const std::string& path, size_t off, size_t n, const void* s
 // for the seal, checks the size against its own file (a different checkpoint or a failed fill (size 0): nullptr, the
 // caller pins its own copy), maps the table's range and registers it (Mapped | Portable, 1 GB pieces, 16 threads).
 // Never unpinned (the other replicas read the same pages).
-char* pin_host_memfd(int fd, const std::string& path, size_t off, size_t n) {
+char* pin_host_memfd(int fd, const std::string& path, size_t off, size_t n, const std::vector<size_t>* whole) {
     constexpr size_t AL = 4096;
     const size_t lead = off % AL, foff = off - lead, len = lead + n;
     const auto t0 = std::chrono::steady_clock::now();
@@ -291,30 +372,16 @@ char* pin_host_memfd(int fd, const std::string& path, size_t off, size_t n) {
         fprintf(stderr, "[flash] shared n-gram table: mmap: %s: this replica pins its own copy\n", strerror(errno));
         return nullptr;
     }
-    const size_t piece = host_ptr_is_dev_ptr() ? (size_t)1 << 30 : len;  // [wddm-pin]
-    const int nreg = (int)((len + piece - 1) / piece);
-    std::vector<cudaError_t> err(nreg, cudaSuccess);
-    {
-        std::vector<std::thread> th;
-        std::atomic<int> next{0};
-        for (int t = 0; t < std::min(nreg, 16); t++)
-            th.emplace_back([&] {
-                for (int i; (i = next++) < nreg;) {
-                    const size_t o = (size_t)i * piece;
-                    err[i] = host_register_wait(p + o, std::min(piece, len - o), cudaHostRegisterMapped | cudaHostRegisterPortable,
-                                                "pin_host_memfd");
-                }
-            });
-        for (auto& x : th) x.join();
-    }
-    for (auto e : err) CHECK(e == cudaSuccess, "pin_host_memfd: cudaHostRegister: %s", cudaGetErrorString(e));
+    const std::vector<std::pair<size_t, size_t>> segs = pin_segments(n, len, lead, whole, 16, false);
+    const cudaError_t re = pin_register(p, segs, 16, "pin_host_memfd");
+    CHECK(re == cudaSuccess, "pin_host_memfd: cudaHostRegister: %s", cudaGetErrorString(re));
     fprintf(stderr, "[flash] n-gram table shared with the other replicas (memfd): %.1f GB, waited %.1f s for the fill, "
             "registered in %.1f s\n", n / 1e9, wait, secs() - wait);
     return p + lead;
 }
 
 
-char* pin_host(const void* src, size_t n, int threads, bool chunked, const std::vector<int>& numa) {
+char* pin_host(const void* src, size_t n, int threads, bool chunked, const std::vector<int>& numa, const std::vector<size_t>* whole) {
     constexpr size_t PG = (size_t)2 << 20;
     const size_t cap = (n + PG - 1) / PG * PG;
     char* p = nullptr;
@@ -343,7 +410,6 @@ char* pin_host(const void* src, size_t n, int threads, bool chunked, const std::
     numa_place(p, cap, numa);  // before the first touch
     threads = (int)std::max<size_t>(1, std::min<size_t>(threads, cap / PG));
     std::vector<std::thread> th;
-    std::vector<cudaError_t> err(threads, cudaSuccess);
     for (int t = 0; t < threads; t++)
         th.emplace_back([&, t] {
             const size_t c0 = cap / PG * t / threads * PG, c1 = cap / PG * (t + 1) / threads * PG;
@@ -355,22 +421,15 @@ char* pin_host(const void* src, size_t n, int threads, bool chunked, const std::
                 if (e > m) memset(p + m, 0, e - m);
                 charge.touched(e - b);
             }
-            if (chunked) err[t] = host_register_wait(p + c0, c1 - c0, cudaHostRegisterMapped | cudaHostRegisterPortable, "pin_host");
         });
     for (auto& x : th) x.join();
-    if (!chunked) err[0] = host_register_wait(p, cap, cudaHostRegisterMapped | cudaHostRegisterPortable, "pin_host");
-    for (auto e : err) {
-        if (e != cudaSuccess && e != cudaErrorMemoryAllocation) qe_diag::explain_start_failure("pin_host: cudaHostRegister", e);
-        CHECK(e == cudaSuccess, "pin_host: cudaHostRegister: %s", cudaGetErrorString(e));
-    }
+    const std::vector<std::pair<size_t, size_t>> segs = pin_segments(n, cap, 0, whole, threads, !chunked);
+    const cudaError_t re = pin_register(p, segs, threads, "pin_host");
+    if (re != cudaSuccess && re != cudaErrorMemoryAllocation) qe_diag::explain_start_failure("pin_host: cudaHostRegister", re);
+    CHECK(re == cudaSuccess, "pin_host: cudaHostRegister: %s", cudaGetErrorString(re));
     {
         std::vector<std::pair<char*, size_t>> regs;
-        if (!chunked) regs.push_back({p, cap});
-        else
-            for (int t = 0; t < threads; t++) {
-                const size_t c0 = cap / PG * t / threads * PG, c1 = cap / PG * (t + 1) / threads * PG;
-                regs.push_back({p + c0, c1 - c0});
-            }
+        for (const auto& s : segs) regs.push_back({p + s.first, s.second - s.first});
         pin_note(p, p, cap, std::move(regs));
     }
     return p;
