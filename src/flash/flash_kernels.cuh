@@ -2653,7 +2653,8 @@ __global__ void __launch_bounds__(256) k_idx_score_t(const bf16* __restrict__ ik
     for (int i = tid; i < IS_BLK * IDX_HD / 8; i += 256) {
         const int b = i / (IDX_HD / 8), c = i % (IDX_HD / 8);
         uint4 v = make_uint4(0u, 0u, 0u, 0u);
-        if (b0 + b < nlbl) v = *reinterpret_cast<const uint4*>(ikb + (size_t)(b0 + b) * IDX_HD + c * 8);  // (visible blocks only: past them a slot region near the top of the pool ends; [e-idxtile] fix)
+        // live blocks only, as the tensor-core sibling does (review L1): never read past the last visible block
+        if (b0 + b < min(lbmax, nlbl)) v = *reinterpret_cast<const uint4*>(ikb + (size_t)(b0 + b) * IDX_HD + c * 8);
         const bf16* kb = reinterpret_cast<const bf16*>(&v);
 #pragma unroll
         for (int e = 0; e < 8; e++) ks[(c * 8 + e) * (IS_BLK + 1) + b] = __bfloat162float(kb[e]);
