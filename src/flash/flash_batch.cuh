@@ -568,8 +568,11 @@ void Worker::qsa_b(Layer& L, int li, int m, const int* rp, const int* rb, const 
     if (p_.ngpu > 1) k_idx_send<<<p_.ngpu - 1, 256, 0, st_>>>(iloc_, m, xi, p_);
     xpull(xi, 2, m, 0, IDX_TOPB);  // (no peer access: the flags into device memory)
     static const bool isel_seg = env_int("FLASH_IDX_SELSEG", 1);
-    if (seg && isel_seg && iseg * m <= isel_cap_)  // [q35-rev-m3] all blocks resident (they wait on each other)
-        k_idx_select_seg<<<dim3(iseg, m), 512, 0, st_>>>(iscore_, iloc_, posd_, p_, lbmax, iseg, xi, isel_, insel_, iscnt_, isdone_, rp);
+    if (seg && isel_seg) {  // [q35-idxsel-w] resident waves (was: all blocks of one launch resident)
+        const int wseg = std::max(1, isel_cap_ / std::max(m, 1));
+        for (int s0 = 0; s0 < iseg; s0 += wseg)
+            k_idx_select_seg<<<dim3(std::min(wseg, iseg - s0), m), 512, 0, st_>>>(iscore_, iloc_, posd_, p_, lbmax, iseg, xi, isel_, insel_, iscnt_, isdone_, rp, s0);
+    }
     else
     k_idx_select<<<m, 1024, 0, st_>>>(iscore_, iloc_, posd_, p_, lbmax, xi, isel_, insel_, rp, idx_gk_ && !seg, kvs_ ? L.kvp : KvPool(), rb,
                                       kvs_ && m <= MAXM ? psel_ : nullptr);

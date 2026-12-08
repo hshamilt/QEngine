@@ -7230,15 +7230,12 @@ void Worker::qsa(Layer& L, int li, int pos, int m) {
                 // (KV streaming: the rows' keys made resident by the same blocks, kv_need below skipped)
                 if (!istg) xpull(xi, 2, mr, 0, IDX_TOPB);  // (no peer access: the flags into device memory)
                 static const bool isel_seg = env_int("FLASH_IDX_SELSEG", 1);  // [q35-idxsel] 0: k_idx_select
-                const bool selseg_ok = isel_seg && iseg > 0 && iseg <= idx_seg_s_ && !kvs_ && iscnt_ && iseg * mr <= isel_cap_;
-                if (selseg_ok && p_.ngpu == 1)
-                    k_idx_select_seg<<<dim3(iseg, mr), 512, 0, st_>>>(iscore_, iloc_, pp, p_, lbmax, iseg, xi, isel_, insel_, iscnt_, isdone_);
-                else if (selseg_ok && ithr_ && !istg && idx_selseg_tp()) {  // [e-idxsel-tp] TP ranks: threshold, then segments
-                    k_idx_thr<<<mr, 1024, 0, st_>>>(iloc_, pp, p_, xi, ithr_);
-                    KCHK("k_idx_thr");
-                    k_idx_select_seg<<<dim3(iseg, mr), 512, 0, st_>>>(iscore_, iloc_, pp, p_, lbmax, iseg, xi, isel_, insel_, iscnt_, isdone_,
-                                                                      nullptr, ithr_);
-                } else
+                if (isel_seg && iseg > 0 && iseg <= idx_seg_s_ && p_.ngpu == 1 && !kvs_ && iscnt_) {  // [q35-idxsel-w] resident waves (was: all blocks of one launch resident)
+                    const int wseg = std::max(1, isel_cap_ / std::max(mr, 1));
+                    for (int s0 = 0; s0 < iseg; s0 += wseg)
+                        k_idx_select_seg<<<dim3(std::min(wseg, iseg - s0), mr), 512, 0, st_>>>(iscore_, iloc_, pp, p_, lbmax, iseg, xi, isel_, insel_, iscnt_, isdone_, nullptr, s0);
+                }
+                else
                 k_idx_select<<<mr, 1024, 0, st_>>>(iscore_, iloc_, pp, p_, lbmax, xi, isel_, insel_, nullptr, idx_gk_ && !(iseg > 0 && iseg <= idx_seg_s_),
                                                    kvs_ ? L.kvp : KvPool(), rbcur_, mr <= MAXM ? psel_ : nullptr);
                 KCHK("k_idx_select");
