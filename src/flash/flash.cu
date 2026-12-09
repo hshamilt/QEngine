@@ -14,6 +14,7 @@
 #include <new>
 #include <cstring>
 #include "flash_kernels.cuh"
+#include "pin_segments.h"     // [q35-ngram-pin] registration units (tests/pin_segments_unit.cpp)
 #include "flash_pfq.cuh"
 #include "../kernels/watchdog.cuh"
 #include "../gpu_diag.h"
@@ -181,36 +182,6 @@ bool pin_uva_host_pointer() {
     if (cudaDeviceGetAttribute(&v, cudaDevAttrCanUseHostPointerForRegisteredMem, dev) != cudaSuccess) { cudaGetLastError(); return false; }
     return v != 0;
 }
-// The registration units of a pinned buffer, as host byte ranges from the allocation base p. `whole` gives the
-// boundaries (offsets from the returned pointer: first 0, last n) of sub-ranges that a kernel reads linearly from
-// their own device pointer: each becomes one registration, so the device alias cudaHostGetDevicePointer returns for
-// its start stays valid through its last byte. Separate registrations do NOT have contiguous device aliases in general
-// (WSL: the driver interleaves them): a base + row * stride read that leaves its registration reads other memory.
-// Without `whole` (or with true UVA, where the alias is the host address): one_range registers cap as it is (pin_host
-// without `chunked`: a cudaMemcpy across two registrations fails), otherwise page-aligned chunks, `threads` of them.
-std::vector<std::pair<size_t, size_t>> pin_segments(size_t n, size_t cap, size_t lead, const std::vector<size_t>* whole,
-                                                    int threads, bool one_range) {
-    std::vector<std::pair<size_t, size_t>> s;
-    if (one_range) {
-        s.push_back({0, cap});
-        return s;
-    }
-    bool tiles = whole && whole->size() >= 2 && whole->front() == 0 && whole->back() == n;
-    for (size_t i = 1; tiles && i < whole->size(); i++) tiles = (*whole)[i] > (*whole)[i - 1];
-    if (tiles && !pin_uva_host_pointer()) {
-        for (size_t i = 0; i + 1 < whole->size(); i++) s.push_back({lead + (*whole)[i], lead + (*whole)[i + 1]});
-        return s;
-    }
-    threads = std::max(1, threads);
-    const size_t PG = (size_t)2 << 20;
-    const size_t nt = std::max<size_t>(1, std::min<size_t>((size_t)threads, std::max<size_t>(1, cap / PG)));
-    for (size_t t = 0; t < nt; t++) {
-        const size_t a = cap / PG * t / nt * PG;
-        const size_t b = t + 1 == nt ? cap : cap / PG * (t + 1) / nt * PG;  // (the last chunk ends at cap, which pin_host_memfd does not 2 MB-round)
-        s.push_back({a, b});
-    }
-    return s;
-}
 // Registers the segments, `threads` at a time (host_register_wait: out of memory is retried). The first error, else
 // cudaSuccess.
 cudaError_t pin_register(char* p, const std::vector<std::pair<size_t, size_t>>& segs, int threads, const char* what) {
@@ -325,7 +296,7 @@ char* pin_host_file(const std::string& path, size_t off, size_t n, const void* s
             }
         });
     for (auto& x : th) x.join();
-    const std::vector<std::pair<size_t, size_t>> segs = pin_segments(n, cap, lead, whole, threads, false);
+    const std::vector<std::pair<size_t, size_t>> segs = qe_pinseg::segments(n, cap, lead, whole, threads, false, pin_uva_host_pointer());
     const cudaError_t re = pin_register(p, segs, threads, "pin_host_file");
     if (re != cudaSuccess && re != cudaErrorMemoryAllocation) qe_diag::explain_start_failure("pin_host_file: cudaHostRegister", re);
     CHECK(re == cudaSuccess, "pin_host_file: cudaHostRegister: %s", cudaGetErrorString(re));
@@ -371,7 +342,7 @@ char* pin_host_memfd(int fd, const std::string& path, size_t off, size_t n, cons
         fprintf(stderr, "[flash] shared n-gram table: mmap: %s: this replica pins its own copy\n", strerror(errno));
         return nullptr;
     }
-    const std::vector<std::pair<size_t, size_t>> segs = pin_segments(n, len, lead, whole, 16, false);
+    const std::vector<std::pair<size_t, size_t>> segs = qe_pinseg::segments(n, len, lead, whole, 16, false, pin_uva_host_pointer());
     const cudaError_t re = pin_register(p, segs, 16, "pin_host_memfd");
     CHECK(re == cudaSuccess, "pin_host_memfd: cudaHostRegister: %s", cudaGetErrorString(re));
     fprintf(stderr, "[flash] n-gram table shared with the other replicas (memfd): %.1f GB, waited %.1f s for the fill, "
@@ -422,7 +393,7 @@ char* pin_host(const void* src, size_t n, int threads, bool chunked, const std::
             }
         });
     for (auto& x : th) x.join();
-    const std::vector<std::pair<size_t, size_t>> segs = pin_segments(n, cap, 0, whole, threads, !chunked);
+    const std::vector<std::pair<size_t, size_t>> segs = qe_pinseg::segments(n, cap, 0, whole, threads, !chunked, pin_uva_host_pointer());
     const cudaError_t re = pin_register(p, segs, threads, "pin_host");
     if (re != cudaSuccess && re != cudaErrorMemoryAllocation) qe_diag::explain_start_failure("pin_host: cudaHostRegister", re);
     CHECK(re == cudaSuccess, "pin_host: cudaHostRegister: %s", cudaGetErrorString(re));
