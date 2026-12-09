@@ -8,6 +8,7 @@
 - the host-RAM budget at boot (src/host_budget.h): tests/host_budget_unit.cpp, same way;
 - the runtime host-memory pressure response (src/host_pressure.h): tests/host_pressure_unit.cpp, same way;
 - the Flash-Next eviction order and archive-copy rules (src/flash/kv_evict.h): tests/kv_evict_unit.cpp, same way (property test);
+- the idxsel wave plan (src/flash/idxsel_waves.h): tests/idxsel_waves_unit.cpp, same way;
 - SafeTensors::page_out (src/safetensors.cpp, issue #6): tests/page_out_unit.cpp, on a disk directory (not tmpfs);
 - environment writes in src/ only in the Flash-Next constructor and the 27B bench entry; `import app` starts no
   thread (issue #11).
@@ -182,3 +183,7 @@ if __name__ == "__main__":
     test_host_pressure()
     test_page_out()
     print("test_env: ok")
+
+
+def test_idxsel_waves():
+    run_cpp("idxsel_waves_unit")

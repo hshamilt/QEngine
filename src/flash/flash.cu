@@ -14,6 +14,7 @@
 #include <new>
 #include <cstring>
 #include "flash_kernels.cuh"
+#include "idxsel_waves.h"  // [q35-idxsel-w] wave plan (tests/idxsel_waves_unit.cpp)
 #include "flash_pfq.cuh"
 #include "../kernels/watchdog.cuh"
 #include "../gpu_diag.h"
@@ -6978,8 +6979,8 @@ void Worker::qsa(Layer& L, int li, int pos, int m) {
                 const bool selseg_ok = isel_seg && iseg > 0 && iseg <= idx_seg_s_ && !kvs_ && iscnt_;
                 if (selseg_ok && p_.ngpu == 1) {  // [q35-idxsel-w] resident waves (single-launch residency cap no longer gates this path)
                     const int wseg = std::max(1, isel_cap_ / std::max(mr, 1));
-                    for (int s0 = 0; s0 < iseg; s0 += wseg)
-                        k_idx_select_seg<<<dim3(std::min(wseg, iseg - s0), mr), 512, 0, st_>>>(iscore_, iloc_, pp, p_, lbmax, iseg, xi, isel_, insel_, iscnt_, isdone_, nullptr, nullptr, s0);
+                    for (const auto& wv : qe_idxsel::waves(iseg, wseg))
+                        k_idx_select_seg<<<dim3(wv.blocks, mr), 512, 0, st_>>>(iscore_, iloc_, pp, p_, lbmax, iseg, xi, isel_, insel_, iscnt_, isdone_, nullptr, nullptr, wv.start);
                 } else if (selseg_ok && iseg * mr <= isel_cap_ && ithr_ && !istg && idx_selseg_tp()) {  // [e-idxsel-tp] TP ranks: threshold, then segments (one resident launch)
                     k_idx_thr<<<mr, 1024, 0, st_>>>(iloc_, pp, p_, xi, ithr_);
                     KCHK("k_idx_thr");

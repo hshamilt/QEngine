@@ -5,6 +5,7 @@
 // (segments, drafts, sampling) serves every set of slots.
 #pragma once
 #include "../idle_probe.cuh"  // [q35-idle] QE_IDLE_PROBE_SITE (empty unless QE_IDLE_PROBE)
+#include "idxsel_waves.h"     // [q35-idxsel-w] wave plan (tests/idxsel_waves_unit.cpp)
 
 namespace flash {
 static_assert(XROWS == PFM, "rbcur_ is sized PFM rows (flash_seq.cu)");
@@ -570,8 +571,8 @@ void Worker::qsa_b(Layer& L, int li, int m, const int* rp, const int* rb, const 
     static const bool isel_seg = env_int("FLASH_IDX_SELSEG", 1);
     if (seg && isel_seg) {  // [q35-idxsel-w] resident waves (was: all blocks of one launch resident)
         const int wseg = std::max(1, isel_cap_ / std::max(m, 1));
-        for (int s0 = 0; s0 < iseg; s0 += wseg)
-            k_idx_select_seg<<<dim3(std::min(wseg, iseg - s0), m), 512, 0, st_>>>(iscore_, iloc_, posd_, p_, lbmax, iseg, xi, isel_, insel_, iscnt_, isdone_, rp, nullptr, s0);
+        for (const auto& wv : qe_idxsel::waves(iseg, wseg))
+            k_idx_select_seg<<<dim3(wv.blocks, m), 512, 0, st_>>>(iscore_, iloc_, posd_, p_, lbmax, iseg, xi, isel_, insel_, iscnt_, isdone_, rp, nullptr, wv.start);
     }
     else
     k_idx_select<<<m, 1024, 0, st_>>>(iscore_, iloc_, posd_, p_, lbmax, xi, isel_, insel_, rp, idx_gk_ && !seg, kvs_ ? L.kvp : KvPool(), rb,
