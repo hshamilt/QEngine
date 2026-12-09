@@ -8,6 +8,7 @@
 - the host-RAM budget at boot (src/host_budget.h): tests/host_budget_unit.cpp, same way;
 - the runtime host-memory pressure response (src/host_pressure.h): tests/host_pressure_unit.cpp, same way;
 - the Flash-Next eviction order and archive-copy rules (src/flash/kv_evict.h): tests/kv_evict_unit.cpp, same way (property test);
+- the KV-auto card rule (src/flash/kv_auto_rule.h): tests/kv_auto_rule_unit.cpp, same way;
 - SafeTensors::page_out (src/safetensors.cpp, issue #6): tests/page_out_unit.cpp, on a disk directory (not tmpfs);
 - environment writes in src/ only in the Flash-Next constructor and the 27B bench entry; `import app` starts no
   thread (issue #11).
@@ -182,3 +183,7 @@ if __name__ == "__main__":
     test_host_pressure()
     test_page_out()
     print("test_env: ok")
+
+
+def test_kv_auto_rule():
+    run_cpp("kv_auto_rule_unit")

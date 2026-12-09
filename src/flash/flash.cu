@@ -14,6 +14,7 @@
 #include <new>
 #include <cstring>
 #include "flash_kernels.cuh"
+#include "kv_auto_rule.h"  // [q35-kvauto] applies/reserve rule (tests/kv_auto_rule_unit.cpp)
 #include "flash_pfq.cuh"
 #include "../kernels/watchdog.cuh"
 #include "../gpu_diag.h"
@@ -2745,20 +2746,21 @@ void Worker::alloc_state() {
     // conversations stay resident while every request is still limited to the context (slots carve regions out of the
     // pool; lbc_ stays the context's, a row never sees more than max_ctx_ positions). FLASH_KV_AUTO=0 off;
     // FLASH_KV_AUTO_RESERVE_MB: kept for the state, buffers and rings allocated after the pool (default 4096: 3072 left 0.7 GB of experts host-backed in the server, 16 slots)
-    bool kvauto_cards = p_.ngpu >= 2;
-    if (!kvauto_cards) {  // (a 24 GiB card has nothing to spare: one context's pool is all its experts leave)
+    // (rule: src/flash/kv_auto_rule.h; a 24 GiB card has nothing to spare: one context's pool is all its experts leave)
+    long long tmem_b = 0;
+    {
         cudaDeviceProp pr{};
-        if (cudaGetDeviceProperties(&pr, dev_) == cudaSuccess) kvauto_cards = (long long)pr.totalGlobalMem > (24LL << 30);
+        if (cudaGetDeviceProperties(&pr, dev_) == cudaSuccess) tmem_b = (long long)pr.totalGlobalMem;
         else cudaGetLastError();
     }
-    if (kvauto_cards && !p_.pp() && !kv_ram_mode() && !ec_defer_l_.empty() && env_int("FLASH_KV_AUTO", 1)) {
+    if (qe_kvauto::applies(p_.ngpu, tmem_b) && !p_.pp() && !kv_ram_mode() && !ec_defer_l_.empty() && env_int("FLASH_KV_AUTO", 1)) {
         kv_auto_ = true;
         long long ng = 0;
         for (int k = 0; k < (NE + 1) * NGRP; k++) ng += p_.gcard[k] == p_.rank;
         const double exp_b = (double)ng * ec_defer_l_.size() * GRP_BYTES + (double)ec_defer_l_.size() * (2 << 20);
         // one card: 8192 (4096 left only 0.43 GiB free and 0.8 GB of expert groups host-backed at max-ctx 1M;
         // 8192 keeps every group resident with ~3.8 GiB free for the prefill workspace)
-        const double resv = (env_double("FLASH_KV_AUTO_RESERVE_MB", p_.ngpu >= 2 ? 4096.0 : 8192.0) + load_margin().total_mb) * 1048576.0;
+        const double resv = (env_double("FLASH_KV_AUTO_RESERVE_MB", qe_kvauto::reserve_mb_default(p_.ngpu)) + load_margin().total_mb) * 1048576.0;
         const double per = (kv_ram_tok_bytes() + (double)KV_LAYERS * IDX_HD * 2 / IDX_R) * p_.own;  // bytes per period
         const double avail = ((double)free_bytes() - exp_b - resv) * card_share_;
         int pa = (int)std::min(avail / per, (double)(1 << 20) / p_.period * 8);
