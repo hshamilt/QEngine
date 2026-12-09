@@ -3195,7 +3195,8 @@ __global__ void __launch_bounds__(512) k_idx_select_seg(const float* __restrict_
                                                         const __grid_constant__ Xchg xc, int* __restrict__ sel,
                                                         int* __restrict__ nsel, unsigned* __restrict__ cnt,
                                                         unsigned* __restrict__ rowdone, const int* __restrict__ rpos = nullptr,
-                                                        int s0 = 0) { QE_IDLE_PROBE_SITE;
+                                                        int s0 = 0,
+                                                        const unsigned* thr_in = nullptr) { QE_IDLE_PROBE_SITE;
     __shared__ unsigned keys[IDX_TOPB];
     __shared__ unsigned hist[256];
     __shared__ int wcnt[16];

@@ -282,7 +282,6 @@ char* pin_host_file(const std::string& path, size_t off, size_t n, const void* s
     const char* msrc = (const char*)src - lead;  // mapping address of file offset foff
     const long pgsz = sysconf(_SC_PAGESIZE);
     threads = (int)std::max<size_t>(1, std::min<size_t>(threads, cap / PG));
-    const bool split = host_ptr_is_dev_ptr();  // [wddm-pin] false: one registration after the fill
     std::vector<std::thread> th;
     std::vector<size_t> hit(threads, 0);
     for (int t = 0; t < threads; t++)
@@ -7234,6 +7233,10 @@ void Worker::qsa(Layer& L, int li, int pos, int m) {
                     const int wseg = std::max(1, isel_cap_ / std::max(mr, 1));
                     for (int s0 = 0; s0 < iseg; s0 += wseg)
                         k_idx_select_seg<<<dim3(std::min(wseg, iseg - s0), mr), 512, 0, st_>>>(iscore_, iloc_, pp, p_, lbmax, iseg, xi, isel_, insel_, iscnt_, isdone_, nullptr, s0);
+                } else if (isel_seg && iseg > 0 && iseg <= idx_seg_s_ && !kvs_ && iscnt_ && iseg * mr <= isel_cap_ && ithr_ && !istg && idx_selseg_tp()) {  // [e-idxsel-tp] TP ranks: threshold, then segments (upstream v2.0+ path, kept through the port)
+                    k_idx_thr<<<mr, 1024, 0, st_>>>(iloc_, pp, p_, xi, ithr_);
+                    KCHK("k_idx_thr");
+                    k_idx_select_seg<<<dim3(iseg, mr), 512, 0, st_>>>(iscore_, iloc_, pp, p_, lbmax, iseg, xi, isel_, insel_, iscnt_, isdone_, nullptr, 0, ithr_);
                 }
                 else
                 k_idx_select<<<mr, 1024, 0, st_>>>(iscore_, iloc_, pp, p_, lbmax, xi, isel_, insel_, nullptr, idx_gk_ && !(iseg > 0 && iseg <= idx_seg_s_),
