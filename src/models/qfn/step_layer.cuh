@@ -804,16 +804,24 @@ void Worker::qsa(Layer& L, int li, int pos, int m) {
                 // kernels resident, progress relies on blocks being dispatched in index order (a block waits only on lower
                 // segments of its row), as at 512 threads
                 static const bool ss256 = env_int("FLASH_IDX_SELSEG256", 0) != 0;
+                static const bool sel_w = env_int("FLASH_IDX_WAVES", 0) != 0;  // [q35-idxsel-w] port of 6c1fe1a, opt-in (default 0): 1 = overflow segments run in resident waves; 0 = pre-port fallback
                 const int sst = iseg * mr <= isel_cap_ ? 512 : 256;
                 const bool selseg_ok = isel_seg && iseg > 0 && iseg <= idx_seg_s_ && !kvs_ && iscnt_ &&
                                        (sst == 512 || (ss256 && iseg * mr <= isel_cap256_));
                 if (selseg_ok && p_.ngpu == 1)
                     k_idx_select_seg<<<dim3(iseg, mr), sst, 0, st_>>>(iscore_, iloc_, pp, p_, lbmax, iseg, xi, isel_, insel_, iscnt_, isdone_);
+                else if (sel_w && isel_seg && iseg > 0 && iseg <= idx_seg_s_ && !kvs_ && iscnt_ && p_.ngpu == 1) {
+                    // [q35-idxsel-w] resident waves (port of 6c1fe1a): a grid past residency runs in waves of isel_cap_/mr;
+                    // a finished wave publishes its counts at the kernel boundary (cnt[] persists), algorithm unchanged
+                    const int wseg = std::max(1, isel_cap_ / std::max(mr, 1));
+                    for (int w0 = 0; w0 < iseg; w0 += wseg)
+                        k_idx_select_seg<<<dim3(std::min(wseg, iseg - w0), mr), 512, 0, st_>>>(iscore_, iloc_, pp, p_, lbmax, iseg, xi, isel_, insel_, iscnt_, isdone_, nullptr, w0);
+                }
                 else if (selseg_ok && ithr_ && !istg && idx_selseg_tp()) {  // [e-idxsel-tp] TP ranks: threshold, then segments
                     k_idx_thr<<<mr, 1024, 0, st_>>>(iloc_, pp, p_, xi, ithr_);
                     KCHK("k_idx_thr");
                     k_idx_select_seg<<<dim3(iseg, mr), sst, 0, st_>>>(iscore_, iloc_, pp, p_, lbmax, iseg, xi, isel_, insel_, iscnt_, isdone_,
-                                                                      nullptr, ithr_);
+                                                                      nullptr, 0, ithr_);
                 } else
                 k_idx_select<<<mr, 1024, 0, st_>>>(iscore_, iloc_, pp, p_, lbmax, xi, isel_, insel_, nullptr, idx_gk_ && !(iseg > 0 && iseg <= idx_seg_s_),
                                                    kvs_ ? L.kvp : KvPool(), rbcur_, mr <= DECM ? psel_ : nullptr);
