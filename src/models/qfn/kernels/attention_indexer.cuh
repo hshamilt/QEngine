@@ -718,13 +718,13 @@ __global__ void __launch_bounds__(512) k_idx_select_seg(const float* __restrict_
                                                         const __grid_constant__ Xchg xc, int* __restrict__ sel,
                                                         int* __restrict__ nsel, unsigned* __restrict__ cnt,
                                                         unsigned* __restrict__ rowdone, const int* __restrict__ rpos = nullptr,
-                                                        const unsigned* __restrict__ thr_in = nullptr) { QE_IDLE_PROBE_SITE;
+                                                        int s0 = 0, const unsigned* __restrict__ thr_in = nullptr) { QE_IDLE_PROBE_SITE;  // [q35-idxsel-w] s0: the wave's first segment (port of 6c1fe1a)
     __shared__ unsigned keys[IDX_TOPB];
     __shared__ unsigned hist[256];
     __shared__ int wcnt[16];
     __shared__ int s_n, s_base;
     __shared__ unsigned s_last;
-    const int s = blockIdx.x, t = blockIdx.y, lane = threadIdx.x & 31, wid = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    const int s = s0 + blockIdx.x, t = blockIdx.y, lane = threadIdx.x & 31, wid = threadIdx.x >> 5, nw = blockDim.x >> 5;  // [q35-idxsel-w]
     const int pos = rpos ? rpos[t] : *pos0 + t, nbg = (pos + 1) / IDX_R;
     const bool on = nbg > IDX_TOPB;
     const int nlb = on ? owned_upto(p, IDX_R * nbg - 1) / IDX_R : 0;
