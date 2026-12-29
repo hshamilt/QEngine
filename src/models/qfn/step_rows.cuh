@@ -6,6 +6,7 @@
 #pragma once
 #include "../../common/idle_probe.cuh"  // [q35-idle] QE_IDLE_PROBE_SITE (empty unless QE_IDLE_PROBE)
 #include "../../common/drafter_lookup.h"
+#include "idxsel_waves.h"  // [q35-idxsel-w] wave plan rule (tests/idxsel_waves_unit.cpp)
 
 namespace flash {
 static_assert(XROWS == PFM, "rbcur_ is sized PFM rows (flash_seq.cu)");
@@ -662,8 +663,8 @@ void Worker::qsa_b(Layer& L, int li, int m, const int* rp, const int* rb, const 
     static const bool sel_w = env_int("FLASH_IDX_WAVES", 0) != 0;  // [q35-idxsel-w] port of 6c1fe1a, opt-in (default 0): 1 = waves instead of the overflow fallback; 0 = pre-port
     if (seg && isel_seg && sel_w) {  // [q35-idxsel-w] resident waves: a finished wave publishes its counts at the kernel boundary
         const int wseg = std::max(1, isel_cap_ / std::max(m, 1));
-        for (int w0 = 0; w0 < iseg; w0 += wseg)
-            k_idx_select_seg<<<dim3(std::min(wseg, iseg - w0), m), 512, 0, st_>>>(iscore_, iloc_, posd_, p_, lbmax, iseg, xi, isel_, insel_, iscnt_, isdone_, rp, w0);
+        for (const auto& wv : qe_idxsel::waves(iseg, wseg))
+            k_idx_select_seg<<<dim3(wv.blocks, m), 512, 0, st_>>>(iscore_, iloc_, posd_, p_, lbmax, iseg, xi, isel_, insel_, iscnt_, isdone_, rp, wv.start);
     }
     else if (seg && isel_seg && iseg * m <= isel_cap_)  // [q35-rev-m3] all blocks resident (they wait on each other)
         k_idx_select_seg<<<dim3(iseg, m), 512, 0, st_>>>(iscore_, iloc_, posd_, p_, lbmax, iseg, xi, isel_, insel_, iscnt_, isdone_, rp);

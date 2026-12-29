@@ -7,6 +7,7 @@
 #define QE_FLASH_DEV_TU  // [q35-int6-rev L4] the one TU whose c_grp_bytes is set (engine.h)
 #include "engine.h"
 #include "exchange_pp_plan.h"
+#include "idxsel_waves.h"  // [q35-idxsel-w] wave plan rule (tests/idxsel_waves_unit.cpp)
 #include "../../common/kv_slots.h"
 #include "../../common/drafter_lookup.h"
 #include <cuda.h>

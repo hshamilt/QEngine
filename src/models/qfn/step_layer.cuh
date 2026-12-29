@@ -814,8 +814,8 @@ void Worker::qsa(Layer& L, int li, int pos, int m) {
                     // [q35-idxsel-w] resident waves (port of 6c1fe1a): a grid past residency runs in waves of isel_cap_/mr;
                     // a finished wave publishes its counts at the kernel boundary (cnt[] persists), algorithm unchanged
                     const int wseg = std::max(1, isel_cap_ / std::max(mr, 1));
-                    for (int w0 = 0; w0 < iseg; w0 += wseg)
-                        k_idx_select_seg<<<dim3(std::min(wseg, iseg - w0), mr), 512, 0, st_>>>(iscore_, iloc_, pp, p_, lbmax, iseg, xi, isel_, insel_, iscnt_, isdone_, nullptr, w0);
+                    for (const auto& wv : qe_idxsel::waves(iseg, wseg))
+                        k_idx_select_seg<<<dim3(wv.blocks, mr), 512, 0, st_>>>(iscore_, iloc_, pp, p_, lbmax, iseg, xi, isel_, insel_, iscnt_, isdone_, nullptr, wv.start);
                 }
                 else if (selseg_ok && ithr_ && !istg && idx_selseg_tp()) {  // [e-idxsel-tp] TP ranks: threshold, then segments
                     k_idx_thr<<<mr, 1024, 0, st_>>>(iloc_, pp, p_, xi, ithr_);
